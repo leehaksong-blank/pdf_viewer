@@ -1,40 +1,47 @@
-<script>
-    window.onerror = function (msg, url, lineNo) {
-      var r = document.getElementById("root");
-      if (r) {
-        r.innerHTML =
-          '<div style="padding:24px;color:#b91c1c;background:#fef2f2;border:2px solid #ef4444;margin:20px;border-radius:8px;font-weight:bold;">' +
-          "🚨 실행 오류: " + msg + " (줄: " + lineNo + ")</div>";
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>네빌 고다드 연대기 강독 스튜디오 (1939~1972)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body {
+      background-color: #f8fafc;
+      color: #1e293b;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    @media print {
+      @page {
+        size: A4;
+        margin: 15mm 12mm;
       }
-    };
-
-    fetch("./app.jsx?t=" + Date.now(), { cache: "no-store" })
-      .then(function (res) {
-        if (!res.ok) throw new Error("app.jsx를 불러올 수 없습니다 (HTTP " + res.status + ")");
-        return res.text();
-      })
-      .then(function (rawCode) {
-        var cleaned = rawCode
-          .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"]\s*;?\s*$/gm, "")
-          .replace(/^\s*import\s+['"][^'"]+['"]\s*;?\s*$/gm, "")
-          .replace(/^\s*export\s+default\s+/gm, "");
-
-        var compiled = Babel.transform(cleaned, {
-          presets: ["env", "react"],
-          sourceType: "script"
-        }).code;
-
-        var s = document.createElement("script");
-        s.type = "text/javascript";
-        s.textContent = compiled;
-        document.body.appendChild(s);
-      })
-      .catch(function (err) {
-        var r = document.getElementById("root");
-        if (r) {
-          r.innerHTML =
-            '<div style="padding:24px;color:#b91c1c;background:#fef2f2;border:2px solid #ef4444;margin:20px;border-radius:8px;font-weight:bold;">' +
-            "⚠️ 로딩 오류: " + err.message + "</div>";
-        }
-      });
-  </script>
+      body {
+        background-color: #ffffff !important;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .print-container {
+        max-width: 100% !important;
+        padding: 0 !important;
+        margin: 0 !important;
+      }
+      .print-card {
+        break-inside: avoid;
+        page-break-inside: avoid;
+        box-shadow: none !important;
+        border: 1px solid #cbd5e1 !important;
+        margin-bottom: 14px !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel" src="./app.jsx?v=year_front1"></script>
+</body>
+</html>
