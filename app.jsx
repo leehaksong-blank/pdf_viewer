@@ -73,6 +73,7 @@ function App() {
 
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [translatingIdx, setTranslatingIdx] = useState(null);
   const [loadingNote, setLoadingNote] = useState(false);
   const stopRef = useRef(false);
 
@@ -246,6 +247,30 @@ function App() {
     }
   };
 
+  const handleTranslateOne = async (targetIdx) => {
+    const row = items[targetIdx];
+    if (!row?.en) return;
+    if (!apiKey.trim()) return alert("Gemini API Key를 입력하세요.");
+
+    setTranslatingIdx(targetIdx);
+    stopRef.current = false;
+    setStatus(`🌐 ${targetIdx + 1}번 문장 번역 중...`);
+    try {
+      const translated = await callGeminiText(
+        `다음 문장을 자연스러운 한국어로만 번역하세요. 설명이나 따옴표 없이 번역문만 출력:\n\n${row.en}`
+      );
+      setItems((prev) =>
+        prev.map((item, i) => (i === targetIdx ? { ...item, ko: translated } : item))
+      );
+      setStatus(`✅ ${targetIdx + 1}번 문장 번역 완료`);
+    } catch (err) {
+      alert("개별 번역 오류: " + err.message);
+      setStatus(`⚠️ ${targetIdx + 1}번 문장 번역 실패: ${err.message}`);
+    } finally {
+      setTranslatingIdx(null);
+    }
+  };
+
   const handleGenerateCommentary = async (targetIdx) => {
     const row = items[targetIdx];
     if (!row?.en) return;
@@ -394,7 +419,7 @@ function App() {
           </label>
           <button
             onClick={handleTranslateAll}
-            disabled={busy}
+            disabled={busy || translatingIdx !== null}
             className="px-3 py-2 bg-blue-600 rounded font-bold disabled:opacity-50"
           >
             ⚡ 전체 해석
@@ -493,12 +518,25 @@ function App() {
             <div className="flex justify-between items-center border-b pb-2">
               <span className="font-bold">Sentence {String(idx + 1).padStart(2, "0")}</span>
               {cur.en && (
-                <button
-                  onClick={() => speak(cur.en)}
-                  className="px-2.5 py-1 bg-amber-100 text-amber-900 rounded text-xs font-bold"
-                >
-                  🔊 발음
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => handleTranslateOne(idx)}
+                    disabled={busy || translatingIdx !== null}
+                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-bold disabled:opacity-50"
+                  >
+                    {translatingIdx === idx
+                      ? "⏳ 번역 중..."
+                      : cur.ko?.trim()
+                      ? "🔄 재번역"
+                      : "🌐 이 문장 번역"}
+                  </button>
+                  <button
+                    onClick={() => speak(cur.en)}
+                    className="px-2.5 py-1 bg-amber-100 text-amber-900 rounded text-xs font-bold"
+                  >
+                    🔊 발음
+                  </button>
+                </div>
               )}
             </div>
             <p className="text-[15pt] leading-relaxed">{cur.en}</p>
@@ -521,12 +559,25 @@ function App() {
               <div className="flex justify-between items-center text-xs font-bold text-slate-600">
                 <span>Sentence {String(i + 1).padStart(2, "0")}</span>
                 {row.en && (
-                  <button
-                    onClick={() => speak(row.en)}
-                    className="px-2 py-1 bg-amber-100 text-amber-900 rounded"
-                  >
-                    🔊 발음
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => handleTranslateOne(i)}
+                      disabled={busy || translatingIdx !== null}
+                      className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded disabled:opacity-50"
+                    >
+                      {translatingIdx === i
+                        ? "⏳ 번역 중..."
+                        : row.ko?.trim()
+                        ? "🔄 재번역"
+                        : "🌐 번역"}
+                    </button>
+                    <button
+                      onClick={() => speak(row.en)}
+                      className="px-2 py-1 bg-amber-100 text-amber-900 rounded"
+                    >
+                      🔊 발음
+                    </button>
+                  </div>
                 )}
               </div>
               <p className="text-[14pt] leading-relaxed">{row.en}</p>
