@@ -68,6 +68,9 @@ function App() {
   const [mode, setMode] = useState("single"); // "single" | "list"
   const [hideKo, setHideKo] = useState(false);
 
+  const [jumpInput, setJumpInput] = useState("");
+  const [bookmarkInput, setBookmarkInput] = useState("");
+
   const [apiKey, setApiKey] = useState(() => localStorage.getItem("pv_api_key") || "");
   const [modelName, setModelName] = useState(() => localStorage.getItem("pv_model") || MODEL_CANDIDATES[0]);
 
@@ -98,21 +101,52 @@ function App() {
     localStorage.setItem("pv_model", modelName);
   }, [modelName]);
 
-  // 현재 문서 이동 시 마지막 읽은 위치 자동 기록
-  useEffect(() => {
-    if (!items.length) return;
-    setBookmarks((prev) => ({
-      ...prev,
-      [docTitle]: { idx, updatedAt: new Date().toISOString() }
-    }));
-  }, [docTitle, idx, items.length]);
-
   const doneCount = useMemo(
     () => items.filter((r) => r && r.ko && r.ko.trim()).length,
     [items]
   );
 
   const savedBookmarkIdx = bookmarks[docTitle]?.idx ?? 0;
+
+  const moveToSentence = (targetIdx) => {
+    if (!items.length) return;
+    const clamped = Math.min(Math.max(0, targetIdx), items.length - 1);
+    setIdx(clamped);
+    if (mode === "list") {
+      setTimeout(() => {
+        document
+          .getElementById(`sentence-${clamped}`)
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 50);
+    }
+  };
+
+  const handleJumpToSentence = (e) => {
+    e?.preventDefault();
+    if (!items.length) return;
+    const num = parseInt(jumpInput, 10);
+    if (isNaN(num) || num < 1 || num > items.length) {
+      return alert(`1부터 ${items.length} 사이의 문장 번호를 입력하세요.`);
+    }
+    moveToSentence(num - 1);
+    setStatus(`🔎 ${num}번 문장으로 이동했습니다.`);
+    setJumpInput("");
+  };
+
+  const handleSetBookmark = (e) => {
+    e?.preventDefault();
+    if (!items.length) return;
+    const num = bookmarkInput.trim() === "" ? idx + 1 : parseInt(bookmarkInput, 10);
+    if (isNaN(num) || num < 1 || num > items.length) {
+      return alert(`1부터 ${items.length} 사이의 번호를 입력하세요.`);
+    }
+    setBookmarks((prev) => ({
+      ...prev,
+      [docTitle]: { idx: num - 1, updatedAt: new Date().toISOString() }
+    }));
+    setStatus(`📌 ${num}번 문장을 책갈피로 지정했습니다.`);
+    setBookmarkInput("");
+  };
 
   const callGeminiText = async (promptText) => {
     const candidates = [modelName.trim(), ...MODEL_CANDIDATES].filter(
@@ -318,7 +352,7 @@ function App() {
   const handleExportJson = () => {
     const payload = {
       docTitle,
-      bookmarkIdx: idx,
+      bookmarkIdx: savedBookmarkIdx,
       savedAt: new Date().toISOString(),
       sentences: items
     };
@@ -359,7 +393,13 @@ function App() {
           typeof parsed?.bookmarkIdx === "number"
             ? parsed.bookmarkIdx
             : bookmarks[loadedTitle]?.idx ?? 0;
-        setIdx(Math.min(Math.max(0, bmIdx), normalized.length - 1));
+        const safeBm = Math.min(Math.max(0, bmIdx), normalized.length - 1);
+
+        setBookmarks((prev) => ({
+          ...prev,
+          [loadedTitle]: { idx: safeBm, updatedAt: new Date().toISOString() }
+        }));
+        setIdx(safeBm);
         setStatus(`📂 ${file.name} 불러오기 완료 (${normalized.length}문장)`);
       } catch (err) {
         alert("JSON 파싱 오류: " + err.message);
@@ -448,41 +488,82 @@ function App() {
         </div>
       </header>
 
-      <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex flex-wrap items-center gap-2 text-xs">
-        <input
-          type="password"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder="Gemini API Key"
-          className="flex-1 min-w-[180px] px-3 py-1.5 rounded border bg-white"
-        />
-        <input
-          type="text"
-          value={modelName}
-          onChange={(e) => setModelName(e.target.value)}
-          placeholder="모델명"
-          className="w-52 px-3 py-1.5 rounded border bg-white"
-        />
-        {items.length > 0 && (
+      <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl space-y-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder="Gemini API Key"
+            className="flex-1 min-w-[180px] px-3 py-1.5 rounded border bg-white"
+          />
+          <input
+            type="text"
+            value={modelName}
+            onChange={(e) => setModelName(e.target.value)}
+            placeholder="모델명"
+            className="w-52 px-3 py-1.5 rounded border bg-white"
+          />
           <button
-            onClick={() => setIdx(Math.min(savedBookmarkIdx, items.length - 1))}
-            className="px-3 py-1.5 bg-amber-600 text-white rounded font-bold"
+            onClick={() => setMode(mode === "single" ? "list" : "single")}
+            className="px-3 py-1.5 bg-slate-800 text-white rounded font-bold"
           >
-            📌 책갈피 ({savedBookmarkIdx + 1}번)
+            {mode === "single" ? "📜 전체 리스트" : "🗂️ 한 문장 보기"}
           </button>
+          <button
+            onClick={() => setHideKo(!hideKo)}
+            className="px-3 py-1.5 bg-stone-700 text-white rounded font-bold"
+          >
+            {hideKo ? "👀 해석 보이기" : "🙈 해석 가리기"}
+          </button>
+        </div>
+
+        {items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200/80">
+            <button
+              onClick={() => moveToSentence(savedBookmarkIdx)}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded font-bold"
+            >
+              📌 책갈피 이동 ({savedBookmarkIdx + 1}번)
+            </button>
+
+            <form onSubmit={handleSetBookmark} className="flex items-center gap-1">
+              <input
+                type="number"
+                min={1}
+                max={items.length}
+                value={bookmarkInput}
+                onChange={(e) => setBookmarkInput(e.target.value)}
+                placeholder={`책갈피 번호 (현재 ${idx + 1})`}
+                className="w-36 px-2.5 py-1.5 rounded border bg-white"
+              />
+              <button
+                type="submit"
+                className="px-2.5 py-1.5 bg-amber-800 hover:bg-amber-900 text-white rounded font-bold"
+              >
+                📌 지정
+              </button>
+            </form>
+
+            <form onSubmit={handleJumpToSentence} className="flex items-center gap-1 ml-auto">
+              <input
+                type="number"
+                min={1}
+                max={items.length}
+                value={jumpInput}
+                onChange={(e) => setJumpInput(e.target.value)}
+                placeholder={`이동할 번호 (1~${items.length})`}
+                className="w-36 px-2.5 py-1.5 rounded border bg-white"
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded font-bold"
+              >
+                이동
+              </button>
+            </form>
+          </div>
         )}
-        <button
-          onClick={() => setMode(mode === "single" ? "list" : "single")}
-          className="px-3 py-1.5 bg-slate-800 text-white rounded font-bold"
-        >
-          {mode === "single" ? "📜 전체 리스트" : "🗂️ 한 문장 보기"}
-        </button>
-        <button
-          onClick={() => setHideKo(!hideKo)}
-          className="px-3 py-1.5 bg-stone-700 text-white rounded font-bold"
-        >
-          {hideKo ? "👀 해석 보이기" : "🙈 해석 가리기"}
-        </button>
       </div>
 
       {status && <div className="text-xs font-bold text-blue-800">{status}</div>}
@@ -555,7 +636,13 @@ function App() {
       ) : (
         <div className="space-y-4">
           {items.map((row, i) => (
-            <div key={i} className="bg-white border rounded-xl p-5 space-y-3">
+            <div
+              key={i}
+              id={`sentence-${i}`}
+              className={`bg-white border rounded-xl p-5 space-y-3 ${
+                i === idx ? "ring-2 ring-amber-400" : ""
+              }`}
+            >
               <div className="flex justify-between items-center text-xs font-bold text-slate-600">
                 <span>Sentence {String(i + 1).padStart(2, "0")}</span>
                 {row.en && (
