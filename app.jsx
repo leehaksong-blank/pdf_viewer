@@ -355,7 +355,7 @@ function App() {
   const cur = items[idx] || { en: "", ko: "", commentary: null };
 
   const renderCommentaryBox = (row, rowIdx) => (
-    <div className="pt-3 mt-3 border-t border-stone-200 text-xs space-y-1.5">
+    <div className="pt-4 mt-4 border-t border-stone-200 text-[15px] leading-[1.65] space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="font-bold text-stone-700">해설 (성경 · 철학 · Gann)</span>
         <button
