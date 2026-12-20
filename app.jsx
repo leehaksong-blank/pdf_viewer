@@ -12,7 +12,7 @@ const BATCH_SIZE = 10;
 const hasKorean = (str) => /[가-힣]/.test(str || "");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// 1단계: 좌표 기반 PDF 텍스트 추출 (글자 사이 강제 공백 방지 + 줄 끝 하이픈 복원)
+// 1단계: 좌표 기반 PDF 텍스트 추출 (단어 내부 공백 최소화 + 줄 끝 하이픈 복원)
 const extractPageText = (content) => {
   let out = "";
   let prev = null;
@@ -36,7 +36,7 @@ const extractPageText = (content) => {
         }
       } else {
         const gap = x - (prev.x + prev.width);
-        if (gap > fontSize * 0.18 && !out.endsWith(" ") && !str.startsWith(" ")) {
+        if (gap > fontSize * 0.35 && !out.endsWith(" ") && !str.startsWith(" ")) {
           out += " ";
         }
       }
@@ -63,13 +63,13 @@ const pairSentences = (raw) => {
     if (!hasKorean(cur)) {
       const next = raw[i + 1] || "";
       if (hasKorean(next)) {
-        out.push({ en: cur, ko: next, commentary: null });
+        out.push({ en: cur, ko: next, commentary: null, fixed: false });
         i += 1;
       } else {
-        out.push({ en: cur, ko: "", commentary: null });
+        out.push({ en: cur, ko: "", commentary: null, fixed: false });
       }
     } else {
-      out.push({ en: "", ko: cur, commentary: null });
+      out.push({ en: "", ko: cur, commentary: null, fixed: false });
     }
   }
   return out;
@@ -184,6 +184,11 @@ function App() {
     [items]
   );
 
+  const fixedCount = useMemo(
+    () => items.filter((r) => r && r.fixed).length,
+    [items]
+  );
+
   const font = FONT_PRESETS[fontLevel] || FONT_PRESETS[1];
   const savedBookmarkIdx = bookmarks[docTitle]?.idx ?? 0;
 
@@ -258,7 +263,7 @@ function App() {
     throw lastErr || new Error("사용 가능한 Gemini 모델을 찾지 못했습니다.");
   };
 
-  // 2단계: 배치 단위 OCR 원문 복원 + 한국어 번역
+  // 배치 단위 OCR 원문 복원 + 한국어 번역
   const fixAndTranslateBatch = async (enList) => {
     const prompt = [
       "아래 영어 문장 배열에는 스캔 PDF OCR로 인해 띄어쓰기·철자·날짜·하이픈이 깨진 부분이 있을 수 있습니다.",
@@ -298,6 +303,7 @@ function App() {
     };
   };
 
+  // PDF 파일 업로드 및 텍스트 추출
   const handlePdfUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -327,7 +333,7 @@ function App() {
       setItems(paired);
       const bm = bookmarks[cleanTitle]?.idx;
       setIdx(typeof bm === "number" && bm < paired.length ? bm : 0);
-      setStatus(`✅ ${paired.length}문장 추출 완료 (좌표 기반 공백 보정 적용)`);
+      setStatus(`✅ ${paired.length}문장 추출 완료`);
     } catch (err) {
       alert("PDF 로딩 오류: " + err.message);
       setStatus("");
@@ -367,22 +373,21 @@ function App() {
         const batchEn = batchIdx.map((i) => next[i].en);
 
         setStatus(
-          `⚡ 원문 교정 + 해석 중 (${processed + 1}~${processed + batchIdx.length} / 남은 ${pendingIndices.length}문장)`
+          `⚡ 미번역 원문 교정+해석 중 (${processed + 1}~${processed + batchIdx.length} / 남은 ${pendingIndices.length}문장)`
         );
 
         try {
           const results = await fixAndTranslateBatch(batchEn);
           results.forEach((res, offset) => {
             const targetIdx = batchIdx[offset];
-            next[targetIdx] = { ...next[targetIdx], en: res.en, ko: res.ko };
+            next[targetIdx] = { ...next[targetIdx], en: res.en, ko: res.ko, fixed: true };
           });
         } catch (batchErr) {
           if (stopRef.current) throw batchErr;
-          // 배치 파싱 실패 시 해당 구간만 1문장씩 안전 처리
           for (const targetIdx of batchIdx) {
             if (stopRef.current) break;
             const single = await fixAndTranslateOne(next[targetIdx].en);
-            next[targetIdx] = { ...next[targetIdx], en: single.en, ko: single.ko };
+            next[targetIdx] = { ...next[targetIdx], en: single.en, ko: single.ko, fixed: true };
             await sleep(1200);
           }
         }
@@ -405,7 +410,74 @@ function App() {
     }
   };
 
-  // 현재 문장(또는 선택한 문장)만 OCR 원문 복원 + 재해석
+  // 이미 해석된 문장까지 포함해 OCR 깨진 원문(en) + 해석(ko) 전체 일괄 교정
+  const handleFixAllSentences = async () => {
+    if (!apiKey.trim()) return alert("Gemini API Key를 입력하세요.");
+    if (!items.length) return alert("먼저 PDF 또는 JSON을 불러오세요.");
+
+    const targetIndices = [];
+    items.forEach((row, i) => {
+      if (row.en && !row.fixed) targetIndices.push(i);
+    });
+
+    if (!targetIndices.length) {
+      setStatus("🎉 이미 모든 문장의 원문 교정이 완료되었습니다.");
+      return;
+    }
+
+    setBusy(true);
+    stopRef.current = false;
+    const next = items.map((r) => ({ ...r }));
+
+    try {
+      let processed = 0;
+      for (let start = 0; start < targetIndices.length; start += BATCH_SIZE) {
+        if (stopRef.current) {
+          setStatus(`⏸️ 교정 중지됨 (${processed}/${targetIndices.length} 완료, 다시 누르면 이어서 진행)`);
+          break;
+        }
+
+        const batchIdx = targetIndices.slice(start, start + BATCH_SIZE);
+        const batchEn = batchIdx.map((i) => next[i].en);
+
+        setStatus(
+          `🔧 전체 원문 교정+재해석 중 (${processed + 1}~${processed + batchIdx.length} / 남은 ${targetIndices.length}문장)`
+        );
+
+        try {
+          const results = await fixAndTranslateBatch(batchEn);
+          results.forEach((res, offset) => {
+            const tIdx = batchIdx[offset];
+            next[tIdx] = { ...next[tIdx], en: res.en, ko: res.ko, fixed: true };
+          });
+        } catch (batchErr) {
+          if (stopRef.current) throw batchErr;
+          for (const tIdx of batchIdx) {
+            if (stopRef.current) break;
+            const single = await fixAndTranslateOne(next[tIdx].en);
+            next[tIdx] = { ...next[tIdx], en: single.en, ko: single.ko, fixed: true };
+            await sleep(1200);
+          }
+        }
+
+        processed += batchIdx.length;
+        setItems([...next]);
+        if (start + BATCH_SIZE < targetIndices.length) await sleep(2000);
+      }
+
+      if (!stopRef.current) {
+        setStatus(`🎉 전체 ${next.length}문장 원문 교정 및 해석 완료!`);
+      }
+    } catch (err) {
+      setItems([...next]);
+      setStatus(`⚠️ 교정 중단됨: ${err.message} (다시 누르면 이어서 진행)`);
+    } finally {
+      setBusy(false);
+      stopRef.current = false;
+    }
+  };
+
+  // 현재 문장만 OCR 원문 복원 + 재해석
   const handleFixSentence = async (targetIdx) => {
     const row = items[targetIdx];
     if (!row?.en) return;
@@ -416,7 +488,7 @@ function App() {
       const fixed = await fixAndTranslateOne(row.en);
       setItems((prev) =>
         prev.map((item, i) =>
-          i === targetIdx ? { ...item, en: fixed.en, ko: fixed.ko } : item
+          i === targetIdx ? { ...item, en: fixed.en, ko: fixed.ko, fixed: true } : item
         )
       );
       setStatus(`✅ Sentence ${targetIdx + 1} 원문 교정 및 재해석 완료`);
@@ -471,6 +543,7 @@ function App() {
     }
   };
 
+  // JSON 내보내기
   const handleExportJson = () => {
     const payload = {
       docTitle,
@@ -489,6 +562,7 @@ function App() {
     URL.revokeObjectURL(url);
   };
 
+  // JSON 불러오기
   const handleImportJson = (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -505,7 +579,8 @@ function App() {
         const normalized = arr.map((r) => ({
           en: r.en || "",
           ko: r.ko || "",
-          commentary: r.commentary || null
+          commentary: r.commentary || null,
+          fixed: Boolean(r.fixed)
         }));
 
         setDocTitle(loadedTitle);
@@ -542,7 +617,7 @@ function App() {
     window.speechSynthesis.speak(u);
   };
 
-  const cur = items[idx] || { en: "", ko: "", commentary: null };
+  const cur = items[idx] || { en: "", ko: "", commentary: null, fixed: false };
 
   const renderCommentaryBox = (row, rowIdx) => (
     <div className={`pt-4 mt-4 border-t border-stone-200 ${font.note} leading-[1.65] space-y-2.5`}>
@@ -571,9 +646,16 @@ function App() {
   const renderCard = (row, rowIdx) => (
     <div className="bg-white border rounded-2xl p-6 shadow-sm space-y-4">
       <div className="flex flex-wrap justify-between items-center gap-2 border-b pb-3">
-        <span className="text-lg font-bold text-slate-900">
-          Sentence {String(rowIdx + 1).padStart(2, "0")}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-lg font-bold text-slate-900">
+            Sentence {String(rowIdx + 1).padStart(2, "0")}
+          </span>
+          {row.fixed && (
+            <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-xs font-bold">
+              교정됨
+            </span>
+          )}
+        </div>
         <div className="flex flex-wrap gap-2">
           {row.en && (
             <button
@@ -616,7 +698,7 @@ function App() {
         <div>
           <div className="text-xs text-amber-400 font-bold uppercase tracking-wider">pdf_viewer</div>
           <h1 className="text-xl font-bold">
-            {docTitle} ({doneCount}/{items.length} 해석됨)
+            {docTitle} (해석 {doneCount}/{items.length} · 교정 {fixedCount})
           </h1>
         </div>
         <div className="flex flex-wrap gap-2 text-sm">
@@ -629,7 +711,14 @@ function App() {
             disabled={busy}
             className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg font-bold disabled:opacity-50"
           >
-            ⚡ 전체 해석 (10문장)
+            ⚡ 전체 해석
+          </button>
+          <button
+            onClick={handleFixAllSentences}
+            disabled={busy}
+            className="px-3.5 py-2 bg-sky-600 hover:bg-sky-500 rounded-lg font-bold disabled:opacity-50"
+          >
+            🔧 전체 원문교정
           </button>
           {busy && (
             <button
