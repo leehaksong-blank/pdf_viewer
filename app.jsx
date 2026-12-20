@@ -9,13 +9,22 @@ const MODEL_CANDIDATES = [
 
 const hasKorean = (str) => /[가-힣]/.test(str || "");
 
-const splitSentences = (text) =>
+const cleanExtractedText = (text) =>
   (text || "")
+    .replace(/\b([A-Za-z])\s+([A-Za-z]{1,2})\b/g, (m, a, b) =>
+      ["a", "i"].includes(a.toLowerCase()) ? m : a + b
+    )
     .replace(/\s+/g, " ")
-    .trim()
+    .trim();
+
+const splitSentences = (text) => {
+  const cleaned = cleanExtractedText(text);
+  if (!cleaned) return [];
+  return cleaned
     .split(/(?<=[.?!])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 1);
+};
 
 const pairSentences = (raw) => {
   const out = [];
@@ -24,66 +33,151 @@ const pairSentences = (raw) => {
     if (!hasKorean(cur)) {
       const next = raw[i + 1] || "";
       if (hasKorean(next)) {
-        out.push({ en: cur, ko: next });
+        out.push({ en: cur, ko: next, commentary: null });
         i += 1;
       } else {
-        out.push({ en: cur, ko: "" });
+        out.push({ en: cur, ko: "", commentary: null });
       }
     } else {
-      out.push({ en: "", ko: cur });
+      out.push({ en: "", ko: cur, commentary: null });
     }
   }
   return out;
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function App() {
-  const [docTitle, setDocTitle] = useState(() => localStorage.getItem("pdf_viewer_title") || "document");
+  const [docTitle, setDocTitle] = useState(() => localStorage.getItem("pv_doc") || "document");
   const [items, setItems] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem("pdf_viewer_items") || "[]");
+      return JSON.parse(localStorage.getItem("pv_items") || "[]");
     } catch {
       return [];
     }
   });
+  const [bookmarks, setBookmarks] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("pv_bookmarks") || "{}");
+    } catch {
+      return {};
+    }
+  });
+
   const [idx, setIdx] = useState(0);
   const [mode, setMode] = useState("single"); // "single" | "list"
   const [hideKo, setHideKo] = useState(false);
 
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem("gemini_api_key") || "");
-  const [modelName, setModelName] = useState(
-    () => localStorage.getItem("pdf_viewer_model") || MODEL_CANDIDATES[0]
-  );
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem("pv_api_key") || "");
+  const [modelName, setModelName] = useState(() => localStorage.getItem("pv_model") || MODEL_CANDIDATES[0]);
 
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadingNote, setLoadingNote] = useState(false);
   const stopRef = useRef(false);
 
   useEffect(() => {
     try {
-      localStorage.setItem("pdf_viewer_title", docTitle);
-      localStorage.setItem("pdf_viewer_items", JSON.stringify(items));
+      localStorage.setItem("pv_doc", docTitle);
+      localStorage.setItem("pv_items", JSON.stringify(items));
     } catch {}
   }, [docTitle, items]);
 
   useEffect(() => {
-    localStorage.setItem("gemini_api_key", apiKey);
+    try {
+      localStorage.setItem("pv_bookmarks", JSON.stringify(bookmarks));
+    } catch {}
+  }, [bookmarks]);
+
+  useEffect(() => {
+    localStorage.setItem("pv_api_key", apiKey);
   }, [apiKey]);
 
   useEffect(() => {
-    localStorage.setItem("pdf_viewer_model", modelName);
+    localStorage.setItem("pv_model", modelName);
   }, [modelName]);
+
+  // 현재 문서 이동 시 마지막 읽은 위치 자동 기록
+  useEffect(() => {
+    if (!items.length) return;
+    setBookmarks((prev) => ({
+      ...prev,
+      [docTitle]: { idx, updatedAt: new Date().toISOString() }
+    }));
+  }, [docTitle, idx, items.length]);
 
   const doneCount = useMemo(
     () => items.filter((r) => r && r.ko && r.ko.trim()).length,
     [items]
   );
 
+  const savedBookmarkIdx = bookmarks[docTitle]?.idx ?? 0;
+
+  const callGeminiText = async (promptText) => {
+    const candidates = [modelName.trim(), ...MODEL_CANDIDATES].filter(
+      (v, i, a) => v && a.indexOf(v) === i
+    );
+    let lastErr = null;
+
+    for (const model of candidates) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (stopRef.current) throw new Error("사용자에 의해 중지되었습니다.");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 35000);
+
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: promptText }] }],
+                generationConfig: { temperature: 0.25 }
+              })
+            }
+          );
+          clearTimeout(timer);
+
+          const data = await res.json();
+          if (data.error) {
+            const msg = data.error.message || "";
+            const lower = msg.toLowerCase();
+            lastErr = new Error(`[${model}] ${msg}`);
+            if (
+              res.status === 404 ||
+              lower.includes("no longer available") ||
+              lower.includes("not found") ||
+              lower.includes("per day") ||
+              lower.includes("limit: 20")
+            ) {
+              break;
+            }
+            if (res.status === 429 || res.status === 503 || lower.includes("high demand")) {
+              await sleep(6000);
+              continue;
+            }
+            throw lastErr;
+          }
+
+          return (data.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        } catch (err) {
+          clearTimeout(timer);
+          lastErr = err.name === "AbortError" ? new Error(`[${model}] 응답 시간 초과`) : err;
+          await sleep(2000);
+        }
+      }
+    }
+    throw lastErr || new Error("사용 가능한 Gemini 모델을 찾지 못했습니다.");
+  };
+
   const handlePdfUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
     if (!window.pdfjsLib) {
-      alert("PDF.js가 로드되지 않았습니다. 네트워크나 차단 확장프로그램을 확인해 주세요.");
+      alert("index.html에 pdf.js 스크립트가 로드되지 않았습니다.");
       return;
     }
 
@@ -100,9 +194,11 @@ function App() {
         fullText += content.items.map((it) => it.str).join(" ") + "\n";
       }
       const paired = pairSentences(splitSentences(fullText));
-      setDocTitle(file.name.replace(/\.pdf$/i, ""));
+      const cleanTitle = file.name.replace(/\.pdf$/i, "");
+      setDocTitle(cleanTitle);
       setItems(paired);
-      setIdx(0);
+      const bm = bookmarks[cleanTitle]?.idx;
+      setIdx(typeof bm === "number" && bm < paired.length ? bm : 0);
       setStatus(`✅ ${paired.length}문장 추출 완료`);
     } catch (err) {
       alert("PDF 로딩 오류: " + err.message);
@@ -110,46 +206,6 @@ function App() {
     } finally {
       setBusy(false);
     }
-  };
-
-  const translateOne = async (enText) => {
-    const candidates = [modelName.trim(), ...MODEL_CANDIDATES].filter(
-      (v, i, a) => v && a.indexOf(v) === i
-    );
-    let lastErr = null;
-
-    for (const model of candidates) {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{
-                parts: [{
-                  text: `다음 영어 문장을 자연스러운 한국어로만 번역하세요. 부연 설명 없이 번역문만 출력하세요.\n\n${enText}`
-                }]
-              }]
-            })
-          }
-        );
-        const data = await res.json();
-        if (data.error) {
-          const msg = data.error.message || "";
-          lastErr = new Error(`[${model}] ${msg}`);
-          const lower = msg.toLowerCase();
-          if (res.status === 404 || lower.includes("no longer available") || lower.includes("not found")) {
-            continue;
-          }
-          throw lastErr;
-        }
-        return (data.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr || new Error("사용 가능한 모델이 없습니다.");
   };
 
   const handleTranslateAll = async () => {
@@ -169,10 +225,14 @@ function App() {
         if (!next[i].en || next[i].ko?.trim()) continue;
 
         setStatus(`⚡ 전체 해석 중 (${i + 1} / ${next.length})`);
-        next[i].ko = await translateOne(next[i].en);
-        if ((i + 1) % 3 === 0 || i === next.length - 1) {
+        next[i].ko = await callGeminiText(
+          `다음 문장을 자연스러운 한국어로만 번역하세요. 설명이나 따옴표 없이 번역문만 출력:\n\n${next[i].en}`
+        );
+
+        if (i % 1 === 0 || i === next.length - 1) {
           setItems([...next]);
         }
+        await sleep(1200);
       }
       if (!stopRef.current) {
         setStatus(`🎉 전체 해석 완료 (${next.filter((r) => r.ko?.trim()).length}/${next.length})`);
@@ -186,9 +246,60 @@ function App() {
     }
   };
 
+  const handleGenerateCommentary = async (targetIdx) => {
+    const row = items[targetIdx];
+    if (!row?.en) return;
+    if (!apiKey.trim()) return alert("Gemini API Key를 입력하세요.");
+
+    setLoadingNote(true);
+    try {
+      const prompt = [
+        "다음 문장의 한국어 해석 아래에 붙일 짧은 해설을 JSON 객체로만 출력하세요.",
+        "키: bible(연관 성경/상징), philosophy(철학·의식 관점), gann(주기·시간·각도·반복 패턴 관점의 연구 메모, 없으면 빈 문자열).",
+        `원문: ${row.en}`,
+        `해석: ${row.ko || ""}`
+      ].join("\n");
+
+      const raw = await callGeminiText(prompt);
+      const cleaned = raw.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
+      let parsed = {};
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch {
+        parsed = { philosophy: cleaned };
+      }
+
+      setItems((prev) =>
+        prev.map((item, i) =>
+          i === targetIdx
+            ? {
+                ...item,
+                commentary: {
+                  bible: parsed.bible || "",
+                  philosophy: parsed.philosophy || "",
+                  gann: parsed.gann || ""
+                }
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      alert("해설 생성 오류: " + err.message);
+    } finally {
+      setLoadingNote(false);
+    }
+  };
+
   const handleExportJson = () => {
-    const payload = { title: docTitle, savedAt: new Date().toISOString(), sentences: items };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const payload = {
+      docTitle,
+      bookmarkIdx: idx,
+      savedAt: new Date().toISOString(),
+      sentences: items
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json;charset=utf-8"
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -208,10 +319,23 @@ function App() {
         const parsed = JSON.parse(ev.target.result);
         const arr = Array.isArray(parsed) ? parsed : parsed?.sentences;
         if (!Array.isArray(arr) || !arr.length) return alert("문장 배열이 없습니다.");
-        if (parsed?.title) setDocTitle(parsed.title);
-        setItems(arr.map((r) => ({ en: r.en || "", ko: r.ko || "" })));
-        setIdx(0);
-        setStatus(`📂 ${file.name} 불러오기 완료 (${arr.length}문장)`);
+
+        const loadedTitle = parsed?.docTitle || parsed?.title || file.name.replace(/\.json$/i, "");
+        const normalized = arr.map((r) => ({
+          en: r.en || "",
+          ko: r.ko || "",
+          commentary: r.commentary || null
+        }));
+
+        setDocTitle(loadedTitle);
+        setItems(normalized);
+
+        const bmIdx =
+          typeof parsed?.bookmarkIdx === "number"
+            ? parsed.bookmarkIdx
+            : bookmarks[loadedTitle]?.idx ?? 0;
+        setIdx(Math.min(Math.max(0, bmIdx), normalized.length - 1));
+        setStatus(`📂 ${file.name} 불러오기 완료 (${normalized.length}문장)`);
       } catch (err) {
         alert("JSON 파싱 오류: " + err.message);
       }
@@ -228,29 +352,68 @@ function App() {
     window.speechSynthesis.speak(u);
   };
 
-  const cur = items[idx] || { en: "", ko: "" };
+  const cur = items[idx] || { en: "", ko: "", commentary: null };
+
+  const renderCommentaryBox = (row, rowIdx) => (
+    <div className="pt-3 mt-3 border-t border-stone-200 text-xs space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-bold text-stone-700">해설 (성경 · 철학 · Gann)</span>
+        <button
+          onClick={() => handleGenerateCommentary(rowIdx)}
+          disabled={loadingNote || !row.en}
+          className="px-2.5 py-1 bg-stone-800 hover:bg-stone-700 text-white rounded font-bold disabled:opacity-50"
+        >
+          {loadingNote && rowIdx === idx ? "⏳ 생성 중..." : "✨ 이 문장 해설"}
+        </button>
+      </div>
+      {row.commentary ? (
+        <div className="space-y-1 text-stone-700 leading-relaxed">
+          {row.commentary.bible && <div><b>성경:</b> {row.commentary.bible}</div>}
+          {row.commentary.philosophy && <div><b>철학:</b> {row.commentary.philosophy}</div>}
+          {row.commentary.gann && <div><b>Gann 메모:</b> {row.commentary.gann}</div>}
+        </div>
+      ) : (
+        <div className="text-stone-400">아직 생성된 해설이 없습니다.</div>
+      )}
+    </div>
+  );
 
   return (
     <div className="min-h-screen p-6 max-w-4xl mx-auto space-y-4">
       <header className="bg-slate-900 text-white p-4 rounded-xl flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="text-[11px] text-amber-400 font-bold">pdf_viewer</div>
-          <h1 className="text-lg font-bold">{docTitle} ({doneCount}/{items.length} 해석됨)</h1>
+          <h1 className="text-lg font-bold">
+            {docTitle} ({doneCount}/{items.length} 해석됨)
+          </h1>
         </div>
         <div className="flex flex-wrap gap-2 text-xs">
           <label className="px-3 py-2 bg-amber-500 text-slate-950 font-bold rounded cursor-pointer">
             📂 PDF 불러오기
             <input type="file" accept=".pdf" onChange={handlePdfUpload} className="hidden" />
           </label>
-          <button onClick={handleTranslateAll} disabled={busy} className="px-3 py-2 bg-blue-600 rounded font-bold disabled:opacity-50">
+          <button
+            onClick={handleTranslateAll}
+            disabled={busy}
+            className="px-3 py-2 bg-blue-600 rounded font-bold disabled:opacity-50"
+          >
             ⚡ 전체 해석
           </button>
           {busy && (
-            <button onClick={() => { stopRef.current = true; }} className="px-3 py-2 bg-rose-600 rounded font-bold">
+            <button
+              onClick={() => {
+                stopRef.current = true;
+              }}
+              className="px-3 py-2 bg-rose-600 rounded font-bold"
+            >
               ⏹ 중지
             </button>
           )}
-          <button onClick={handleExportJson} disabled={!items.length} className="px-3 py-2 bg-emerald-700 rounded font-bold disabled:opacity-50">
+          <button
+            onClick={handleExportJson}
+            disabled={!items.length}
+            className="px-3 py-2 bg-emerald-700 rounded font-bold disabled:opacity-50"
+          >
             💾 JSON 저장
           </button>
           <label className="px-3 py-2 bg-indigo-700 rounded font-bold cursor-pointer">
@@ -260,7 +423,7 @@ function App() {
         </div>
       </header>
 
-      <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex flex-wrap gap-2 text-xs">
+      <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl flex flex-wrap items-center gap-2 text-xs">
         <input
           type="password"
           value={apiKey}
@@ -275,10 +438,24 @@ function App() {
           placeholder="모델명"
           className="w-52 px-3 py-1.5 rounded border bg-white"
         />
-        <button onClick={() => setMode(mode === "single" ? "list" : "single")} className="px-3 py-1.5 bg-slate-800 text-white rounded font-bold">
+        {items.length > 0 && (
+          <button
+            onClick={() => setIdx(Math.min(savedBookmarkIdx, items.length - 1))}
+            className="px-3 py-1.5 bg-amber-600 text-white rounded font-bold"
+          >
+            📌 책갈피 ({savedBookmarkIdx + 1}번)
+          </button>
+        )}
+        <button
+          onClick={() => setMode(mode === "single" ? "list" : "single")}
+          className="px-3 py-1.5 bg-slate-800 text-white rounded font-bold"
+        >
           {mode === "single" ? "📜 전체 리스트" : "🗂️ 한 문장 보기"}
         </button>
-        <button onClick={() => setHideKo(!hideKo)} className="px-3 py-1.5 bg-stone-700 text-white rounded font-bold">
+        <button
+          onClick={() => setHideKo(!hideKo)}
+          className="px-3 py-1.5 bg-stone-700 text-white rounded font-bold"
+        >
           {hideKo ? "👀 해석 보이기" : "🙈 해석 가리기"}
         </button>
       </div>
@@ -292,21 +469,49 @@ function App() {
       ) : mode === "single" ? (
         <div className="space-y-3">
           <div className="flex justify-between items-center text-xs font-bold">
-            <span>{idx + 1} / {items.length}</span>
+            <span>
+              {idx + 1} / {items.length}
+            </span>
             <div className="flex gap-2">
-              <button disabled={idx === 0} onClick={() => setIdx((i) => i - 1)} className="px-3 py-1.5 bg-white border rounded disabled:opacity-40">◀ 이전</button>
-              <button disabled={idx >= items.length - 1} onClick={() => setIdx((i) => i + 1)} className="px-3 py-1.5 bg-slate-900 text-white rounded disabled:opacity-40">다음 ▶</button>
+              <button
+                disabled={idx === 0}
+                onClick={() => setIdx((i) => i - 1)}
+                className="px-3 py-1.5 bg-white border rounded disabled:opacity-40"
+              >
+                ◀ 이전
+              </button>
+              <button
+                disabled={idx >= items.length - 1}
+                onClick={() => setIdx((i) => i + 1)}
+                className="px-3 py-1.5 bg-slate-900 text-white rounded disabled:opacity-40"
+              >
+                다음 ▶
+              </button>
             </div>
           </div>
           <div className="bg-white border rounded-xl p-6 space-y-4">
             <div className="flex justify-between items-center border-b pb-2">
               <span className="font-bold">Sentence {String(idx + 1).padStart(2, "0")}</span>
-              {cur.en && <button onClick={() => speak(cur.en)} className="px-2.5 py-1 bg-amber-100 text-amber-900 rounded text-xs font-bold">🔊 발음</button>}
+              {cur.en && (
+                <button
+                  onClick={() => speak(cur.en)}
+                  className="px-2.5 py-1 bg-amber-100 text-amber-900 rounded text-xs font-bold"
+                >
+                  🔊 발음
+                </button>
+              )}
             </div>
             <p className="text-[15pt] leading-relaxed">{cur.en}</p>
-            <p className={`p-4 bg-stone-50 border-l-4 border-stone-800 rounded text-[14pt] leading-relaxed ${hideKo ? "blur-sm hover:blur-none transition cursor-pointer" : ""}`}>
-              {cur.ko || "(해석 없음)"}
-            </p>
+            <div className="p-4 bg-stone-50 border-l-4 border-stone-800 rounded">
+              <p
+                className={`text-[14pt] leading-relaxed ${
+                  hideKo ? "blur-sm hover:blur-none transition cursor-pointer" : ""
+                }`}
+              >
+                {cur.ko || "(해석 없음)"}
+              </p>
+              {renderCommentaryBox(cur, idx)}
+            </div>
           </div>
         </div>
       ) : (
@@ -315,12 +520,26 @@ function App() {
             <div key={i} className="bg-white border rounded-xl p-5 space-y-3">
               <div className="flex justify-between items-center text-xs font-bold text-slate-600">
                 <span>Sentence {String(i + 1).padStart(2, "0")}</span>
-                {row.en && <button onClick={() => speak(row.en)} className="px-2 py-1 bg-amber-100 text-amber-900 rounded">🔊 발음</button>}
+                {row.en && (
+                  <button
+                    onClick={() => speak(row.en)}
+                    className="px-2 py-1 bg-amber-100 text-amber-900 rounded"
+                  >
+                    🔊 발음
+                  </button>
+                )}
               </div>
               <p className="text-[14pt] leading-relaxed">{row.en}</p>
-              <p className={`p-3 bg-stone-50 border-l-4 border-stone-800 rounded text-[13.5pt] leading-relaxed ${hideKo ? "blur-sm hover:blur-none transition cursor-pointer" : ""}`}>
-                {row.ko || "(해석 없음)"}
-              </p>
+              <div className="p-3 bg-stone-50 border-l-4 border-stone-800 rounded">
+                <p
+                  className={`text-[13.5pt] leading-relaxed ${
+                    hideKo ? "blur-sm hover:blur-none transition cursor-pointer" : ""
+                  }`}
+                >
+                  {row.ko || "(해석 없음)"}
+                </p>
+                {renderCommentaryBox(row, i)}
+              </div>
             </div>
           ))}
         </div>
